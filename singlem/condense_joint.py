@@ -232,20 +232,24 @@ class JointDeconvolver:
             # particular is what under-calls a species at 0.2x, where most of its markers go
             # unsequenced and it is charged for every one of them.
             pinned_columns = set()
-            if pin_weebill_species and len(weebill_col) > 0:
-                fit_alpha = False  # degenerate: the fit sits at e/alpha for any alpha
-                pinned_values = weebill_eff / current_alpha
-                for i, c in enumerate(weebill_col):
-                    value = float(pinned_values[i])
-                    bounds[c] = (value, value)
-                    padding_weight[c] = 0.0
-                    centres[c] = np.inf
-                    pinned_columns.add(int(c))
+            if pin_weebill_species:
+                if len(weebill_col) > 0:
+                    fit_alpha = False  # degenerate: the fit sits at e/alpha for any alpha
+                    pinned_values = weebill_eff / current_alpha
+                    for i, c in enumerate(weebill_col):
+                        value = float(pinned_values[i])
+                        bounds[c] = (value, value)
+                        padding_weight[c] = 0.0
+                        centres[c] = np.inf
+                        pinned_columns.add(int(c))
+                    total_pinned = float(np.sum(pinned_values))
+                else:
+                    total_pinned = 0.0
                 for c in absence_col:
                     bounds[int(c)] = (0.0, 0.0)
                 logging.info("Pinned {} weebill species to their own coverage ({:.2f}x total) and "
                     "fixed {} unreported DB species to zero".format(
-                        len(weebill_col), float(np.sum(pinned_values)), len(absence_col)))
+                        len(weebill_col), total_pinned, len(absence_col)))
 
             # Novel budget. Each domain's community coverage is estimated from the markers
             # alone (see Condenser._domain_coverage_estimates); what weebill's species in that
@@ -801,7 +805,8 @@ class JointDeconvolver:
         ceiling's zero-padded trimmed mean keeps those from becoming novelty.'''
         weebill_species = set(j for j, column in enumerate(columns)
                               if column.kind == 'species' and column.key in weebill_hits)
-        pinning = pin_weebill_species and len(weebill_species) > 0
+        pinning = bool(pin_weebill_species)
+        pinned_set = weebill_species if pinning else set()
         fixed = set(moved_columns)
         for j, column in enumerate(columns):
             if j in weebill_species:
@@ -811,7 +816,14 @@ class JointDeconvolver:
             elif pinning and column.kind == 'species':
                 fixed.add(j)
 
-        orphans = [r for r, (cols, _, _) in enumerate(singlem_rows) if all(c in fixed for c in cols)]
+        # A row is orphaned whenever it has no free columns and at least one
+        # fixed-to-zero column: either every column is fixed to zero, or the
+        # only non-zero columns are pinned weebill species (which are fixed at
+        # their own coverage and cannot absorb extra coverage from the fixed
+        # columns). Pure pinned-species rows are untouched.
+        orphans = [r for r, (cols, _, _) in enumerate(singlem_rows)
+                   if any(c in fixed for c in cols)
+                   and all(c in fixed or c in pinned_set for c in cols)]
         if len(orphans) == 0:
             return singlem_rows, rollup_per_marker
 
@@ -883,14 +895,20 @@ class JointDeconvolver:
                 sample, len(target_of_row), settled_coverage,
                 len(orphans) - len(target_of_row), lost_coverage))
 
-        # Orphan rows that found no clade are dropped; nothing can explain them.
+        # Pure orphan rows that found no clade are dropped; nothing can explain them.
+        # Rows that also carry pinned weebill species keep their pinned columns
+        # (plus the settled ancestor novel column if one was found).
         merged = {}
         orphan_set = set(orphans)
         for r, (cols, coverage, marker) in enumerate(singlem_rows):
             if r in orphan_set:
+                pinned_in_row = [c for c in cols if c in pinned_set]
                 if r not in target_of_row:
-                    continue
-                cols = [target_of_row[r]]
+                    if not pinned_in_row:
+                        continue
+                    cols = pinned_in_row
+                else:
+                    cols = pinned_in_row + [target_of_row[r]]
             key = (marker, frozenset(cols))
             merged[key] = merged.get(key, 0.0) + coverage
         rows = [(sorted(cols), coverage, marker) for (marker, cols), coverage in merged.items()]

@@ -740,39 +740,40 @@ class Condenser:
                         
         del marker_to_taxon_counts
 
-        # Stage 3: Correct the coverages by accounting for each node's descendants
-        for node in sample_summary_root_node:
-            children_coverage = sum([c.coverage for c in node.children.values()])
-            # print("Found cov {} and child coverage {} for {}".format(node.coverage, children_coverage, node.get_taxonomy()))
+        # Stage 3: Correct the coverages by accounting for each node's descendants.
+        # Pass 3a (top-down): convert cumulative clade abundances to rank-specific
+        # residual coverages.
+        nodes_bfs = list(sample_summary_root_node)
+        for node in nodes_bfs:
             if node.word != 'Root':
+                children_coverage = sum([c.coverage for c in node.children.values()])
+                # print("Found cov {} and child coverage {} for {}".format(node.coverage, children_coverage, node.get_taxonomy()))
                 node.coverage = node.coverage - children_coverage
 
                 # Remove the very occasional situations that coverages are
                 # negative.
                 if node.coverage < 0:
                     node.coverage = 0
-                # Apply a general cutoff, which is somewhat arbitrary, but
-                # reduces noise. But don't lose that coverage. The test is on
-                # the node's total coverage: its own plus its children's,
-                # which are still filled (they are visited after this node),
-                # so their descendants are already counted in them.
-                elif node.coverage + children_coverage < min_taxon_coverage:
-                    # While this node's coverage is set to zero, its parent
-                    # should be increased because we don't want to lose coverage.
-                    
-                    # Each parent node has already been visited, so no need to
-                    # calculate the full coverage. Instead, just add this node's
-                    # coverage to the most immediate ancestor with non-zero
-                    # coverage.
-                    parent = node.parent
-                    while parent is not None:  # This should never be None since it runs into Root, but just in case
-                        if parent.coverage != 0 or parent.word == 'Root':
-                            if parent.word != 'Root':
-                                # Never add coverage to the Root node
-                                parent.coverage += node.coverage
-                            break
-                        parent = parent.parent
-                    node.coverage = 0
+
+        # Pass 3b (bottom-up): apply the min_taxon_coverage cutoff, rolling any
+        # sub-threshold clade's coverage up to its immediate parent rather than
+        # losing it. Traversing in reverse BFS order guarantees every child is
+        # processed before its parent, so subtree_cov[node] is exact and any
+        # ancestor whose own residual coverage was 0 still receives its
+        # children's rolled-up coverage before being tested against the cutoff.
+        subtree_cov = {}
+        for node in reversed(nodes_bfs):
+            if node.word == 'Root':
+                continue
+            total_cov = node.coverage + sum(subtree_cov[c] for c in node.children.values())
+            if total_cov < min_taxon_coverage:
+                if node.parent is not None and node.parent.word != 'Root':
+                    # Never add coverage to the Root node
+                    node.parent.coverage += node.coverage
+                node.coverage = 0
+                subtree_cov[node] = 0.0
+            else:
+                subtree_cov[node] = total_cov
 
         return CondensedCommunityProfile(sample, sample_summary_root_node)
 

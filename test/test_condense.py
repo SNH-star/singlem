@@ -102,6 +102,43 @@ class Tests(unittest.TestCase):
         self.assertEqual(0.4, coverages[family])
         self.assertEqual(0, coverages[species])
 
+    def test_min_taxon_coverage_rolls_up_through_zero_residual_ancestors(self):
+        # Genus has 0 own residual coverage and 5 species of 0.2x each (total 1.0x).
+        # Every ancestor has 0 residual coverage, so the old top-down `parent.coverage != 0`
+        # loop walked past g__G all the way to Root and dropped all 1.0x to 0.
+        genus = 'd__Bacteria; p__P; c__C; o__O; f__F; g__G'
+        otus = [self._MinCoverageOtu(genus + '; s__G sp{}'.format(i), 0.2) for i in range(5)]
+        coverages = self._condense_single_marker(otus, 0.35)
+        self.assertEqual(1.0, coverages[genus])
+        for i in range(5):
+            self.assertEqual(0, coverages[genus + '; s__G sp{}'.format(i)])
+
+    def test_min_taxon_coverage_rolls_up_to_deepest_qualifying_ancestor(self):
+        # Order has 1.0x own residual, genus has 0 own residual and two species of 0.2x
+        # each (0.4x total at genus, above 0.35). Coverage should settle on g__G rather
+        # than skipping past it to o__O.
+        order = 'd__Bacteria; p__P; c__C; o__O'
+        genus = order + '; f__F; g__G'
+        coverages = self._condense_single_marker([
+            self._MinCoverageOtu(order, 1.0),
+            self._MinCoverageOtu(genus + '; s__G sp1', 0.2),
+            self._MinCoverageOtu(genus + '; s__G sp2', 0.2)], 0.35)
+        self.assertEqual(1.0, coverages[order])
+        self.assertEqual(0.4, coverages[genus])
+        self.assertEqual(0, coverages[genus + '; s__G sp1'])
+        self.assertEqual(0, coverages[genus + '; s__G sp2'])
+
+    def test_min_taxon_coverage_rolls_up_sub_threshold_phyla_to_domain(self):
+        # Domain has 0 own residual and 5 phyla of 0.2x each (1.0x total at d__Bacteria).
+        # All 1.0x should settle on d__Bacteria, whereas a domain whose total is below
+        # min_taxon_coverage is still discarded (never added to Root).
+        otus = [self._MinCoverageOtu('d__Bacteria; p__P{}'.format(i), 0.2) for i in range(5)]
+        coverages = self._condense_single_marker(otus, 0.35)
+        self.assertEqual(1.0, coverages['d__Bacteria'])
+
+        tiny = self._condense_single_marker([self._MinCoverageOtu('d__Bacteria; p__P0', 0.2)], 0.35)
+        self.assertEqual(0, tiny['d__Bacteria'])
+
     def test_apply_expectation_maximization_core_split1(self):
         otus = ArchiveOtuTable()
         otus.fields = ArchiveOtuTable.FIELDS_VERSION4
@@ -952,6 +989,37 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(2.0, self._coverage_of(profile, 's__S1'), places=3)
         self.assertEqual(0.0, self._coverage_of(profile, 's__S2'))
         self.assertAlmostEqual(0.5, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_settles_pinned_plus_fixed_rows_onto_ancestor(self):
+        from singlem.condense_joint import JointDeconvolver
+        # S1 (in g__G) is pinned at 0.1x while S_other (in g__G2 under the same family)
+        # is unreported by weebill and fixed to 0. Ties spanning two genera create no
+        # genus novel column, so each row has only a pinned species and a fixed-to-0
+        # species (no free column). The unexplained 0.9x should settle on f__F rather
+        # than being lost into the residual.
+        other_sp = 'd__Bacteria;p__P;c__C;o__O;f__F;g__G2;s__S_other'
+        rows = [(marker, 1.0, [self.JOINT_SP1, other_sp]) for marker in ['m1', 'm2', 'm3']]
+        weebill_hits = {_canonical_species_key(self.JOINT_SP1): WeebillHit(self.JOINT_SP1, 0.1)}
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), weebill_hits, alpha=1.0,
+                               l1_penalty=0.0, min_markers=3, min_singlem_coverage=0.35,
+                               pin_weebill_species=True)
+        self.assertAlmostEqual(0.1, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S_other'))
+        self.assertAlmostEqual(0.9, self._coverage_of(profile, 'f__F'), places=3)
+
+    def test_joint_pin_weebill_species_enforced_when_weebill_has_no_hits(self):
+        from singlem.condense_joint import JointDeconvolver
+        # Even when weebill detects zero species in a sample, pin_weebill_species=True
+        # must still fix unreported DB species to 0 and settle their reads onto the
+        # parent genus rather than reporting an uncorroborated species call.
+        rows = [(marker, 1.0, [self.JOINT_SP1]) for marker in ['m1', 'm2', 'm3']]
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=3, min_singlem_coverage=0.35,
+                               pin_weebill_species=True)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S1'))
+        self.assertAlmostEqual(1.0, self._coverage_of(profile, 'g__G'), places=3)
 
     def test_joint_retains_low_coverage_weebill_species(self):
         from singlem.condense_joint import JointDeconvolver
